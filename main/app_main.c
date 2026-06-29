@@ -1,4 +1,6 @@
 #include <stdio.h>
+#include <stdint.h>
+#include <string.h>
 
 #include "esp_log.h"
 #include "esp_err.h"
@@ -9,7 +11,7 @@
 #include "driver/gpio.h"
 #include "driver/i2c_master.h"
 
-#define TAG "i2c_probe"
+#define TAG "grove_i2c_smoke"
 
 // XIAO ESP32S3:
 // D4 = GPIO5 = SDA
@@ -18,6 +20,49 @@
 #define I2C_SCL_GPIO      6
 #define I2C_FREQ_HZ       100000
 #define GROVE_AI_ADDR     0x62
+
+#define I2C_TIMEOUT_MS    1000
+
+// Assumed low-level Grove/SenseCraft transport commands.
+#define SSCMA_PREFIX      0x10
+#define CMD_READ          0x01
+#define CMD_WRITE         0x02
+#define CMD_AVAIL         0x03
+#define CMD_RESET         0x06
+
+
+
+static void dump_ascii(const char *label, const uint8_t *buf, size_t len)
+{
+    printf("%s (%u bytes):\n", label, (unsigned)len);
+
+    for (size_t i = 0; i < len; i++) {
+        char c = (char)buf[i];
+
+        if (c >= 32 && c <= 126) {
+            putchar(c);
+        } else if (c == '\r') {
+            printf("\\r");
+        } else if (c == '\n') {
+            printf("\\n\n");
+        } else {
+            putchar('.');
+        }
+    }
+
+    printf("\n");
+}
+
+static void dump_hex(const char *label, const uint8_t *buf, size_t len)
+{
+    printf("%s (%u bytes):", label, (unsigned)len);
+
+    for (size_t i = 0; i < len; i++) {
+        printf(" %02X", buf[i]);
+    }
+
+    printf("\n");
+}
 
 static void read_i2c_idle_lines(void)
 {
@@ -43,9 +88,141 @@ static void read_i2c_idle_lines(void)
     }
 }
 
+static esp_err_t grove_reset(i2c_master_dev_handle_t dev)
+{
+    const uint8_t tx[] = {
+        SSCMA_PREFIX,
+        CMD_RESET,
+    };
+
+    dump_hex("TX reset", tx, sizeof(tx));
+
+    esp_err_t err = i2c_master_transmit(dev, tx, sizeof(tx), I2C_TIMEOUT_MS);
+
+    ESP_LOGI(TAG, "reset result: %s", esp_err_to_name(err));
+    return err;
+}
+
+static esp_err_t grove_available(i2c_master_dev_handle_t dev, uint16_t *available_out)
+{
+    if (available_out == NULL) {
+        return ESP_ERR_INVALID_ARG;
+    }
+
+    const uint8_t tx[] = {
+        SSCMA_PREFIX,
+        CMD_AVAIL,
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+    };
+
+    uint8_t rx[2] = {0};
+
+    dump_hex("TX avail", tx, sizeof(tx));
+
+    esp_err_t err = i2c_master_transmit(dev, tx, sizeof(tx), I2C_TIMEOUT_MS);
+    ESP_LOGI(TAG, "avail command transmit result: %s", esp_err_to_name(err));
+
+    if (err != ESP_OK) {
+        return err;
+    }
+
+    vTaskDelay(pdMS_TO_TICKS(100));
+
+    err = i2c_master_receive(dev, rx, sizeof(rx), I2C_TIMEOUT_MS);
+    ESP_LOGI(TAG, "avail receive result: %s", esp_err_to_name(err));
+
+    if (err == ESP_OK) {
+        dump_hex("RX avail", rx, sizeof(rx));
+        *available_out = ((uint16_t)rx[0] << 8) | rx[1];
+
+        ESP_LOGI(TAG, "available bytes interpreted as: %u",
+                 (unsigned)*available_out);
+    }
+
+    return err;
+}
+
+static esp_err_t grove_read_raw(i2c_master_dev_handle_t dev,
+                                uint8_t *buf,
+                                uint16_t len)
+{
+    if (buf == NULL || len == 0) {
+        return ESP_ERR_INVALID_ARG;
+    }
+
+    const uint8_t tx[] = {
+        SSCMA_PREFIX,
+        CMD_READ,
+        (uint8_t)(len >> 8),
+        (uint8_t)(len & 0xFF),
+        0x00,
+        0x00,
+    };
+
+    dump_hex("TX read", tx, sizeof(tx));
+    dump_ascii("RX ascii", buf, len);
+
+    esp_err_t err = i2c_master_transmit(dev, tx, sizeof(tx), I2C_TIMEOUT_MS);
+    ESP_LOGI(TAG, "read command transmit result: %s", esp_err_to_name(err));
+
+    if (err != ESP_OK) {
+        return err;
+    }
+
+    vTaskDelay(pdMS_TO_TICKS(100));
+
+    err = i2c_master_receive(dev, buf, len, I2C_TIMEOUT_MS);
+    ESP_LOGI(TAG, "read receive result: %s", esp_err_to_name(err));
+
+    if (err == ESP_OK) {
+        dump_hex("RX raw", buf, len);
+    }
+
+    return err;
+}
+
+static esp_err_t grove_write_at(i2c_master_dev_handle_t dev, const char *cmd)
+{
+    if (cmd == NULL) {
+        return ESP_ERR_INVALID_ARG;
+    }
+
+    size_t cmd_len = strlen(cmd);
+
+    if (cmd_len == 0 || cmd_len > 240) {
+        return ESP_ERR_INVALID_ARG;
+    }
+
+    uint8_t tx[256] = {0};
+
+    tx[0] = SSCMA_PREFIX;
+    tx[1] = CMD_WRITE;
+    tx[2] = (uint8_t)(cmd_len >> 8);
+    tx[3] = (uint8_t)(cmd_len & 0xFF);
+
+    memcpy(&tx[4], cmd, cmd_len);
+
+    // Two trailing zeros, matching the transport examples.
+    tx[4 + cmd_len] = 0x00;
+    tx[5 + cmd_len] = 0x00;
+
+    size_t tx_len = 6 + cmd_len;
+
+    dump_hex("TX AT write", tx, tx_len);
+    ESP_LOGI(TAG, "TX AT text: %s", cmd);
+
+    esp_err_t err = i2c_master_transmit(dev, tx, tx_len, I2C_TIMEOUT_MS);
+
+    ESP_LOGI(TAG, "AT write result: %s", esp_err_to_name(err));
+    return err;
+}
+
 void app_main(void)
 {
-    ESP_LOGI(TAG, "minimal I2C probe starting");
+    ESP_LOGI(TAG, "Grove Vision I2C smoke test starting");
     ESP_LOGI(TAG, "SDA=GPIO%d SCL=GPIO%d addr=0x%02X",
              I2C_SDA_GPIO, I2C_SCL_GPIO, GROVE_AI_ADDR);
 
@@ -54,7 +231,7 @@ void app_main(void)
 
     read_i2c_idle_lines();
 
-    i2c_master_bus_handle_t bus_handle = NULL;
+    i2c_master_bus_handle_t bus = NULL;
 
     i2c_master_bus_config_t bus_config = {
         .clk_source = I2C_CLK_SRC_DEFAULT,
@@ -65,7 +242,7 @@ void app_main(void)
         .flags.enable_internal_pullup = true,
     };
 
-    esp_err_t err = i2c_new_master_bus(&bus_config, &bus_handle);
+    esp_err_t err = i2c_new_master_bus(&bus_config, &bus);
     if (err != ESP_OK) {
         ESP_LOGE(TAG, "i2c_new_master_bus failed: %s", esp_err_to_name(err));
         return;
@@ -73,22 +250,76 @@ void app_main(void)
 
     ESP_LOGI(TAG, "probing address 0x%02X...", GROVE_AI_ADDR);
 
-    err = i2c_master_probe(bus_handle, GROVE_AI_ADDR, 1000);
-
+    err = i2c_master_probe(bus, GROVE_AI_ADDR, I2C_TIMEOUT_MS);
     ESP_LOGI(TAG, "probe result: %s", esp_err_to_name(err));
 
-    if (err == ESP_OK) {
-        ESP_LOGI(TAG, "SUCCESS: device ACKed at 0x%02X", GROVE_AI_ADDR);
-    } else if (err == ESP_ERR_NOT_FOUND) {
-        ESP_LOGW(TAG, "NACK: bus works, but no device answered at 0x%02X", GROVE_AI_ADDR);
-    } else if (err == ESP_ERR_TIMEOUT) {
-        ESP_LOGE(TAG, "TIMEOUT: bus transaction could not complete");
-        ESP_LOGE(TAG, "Likely electrical: stuck line, power, pullups, wiring, or module state");
-    } else {
-        ESP_LOGE(TAG, "unexpected probe error: %s", esp_err_to_name(err));
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "device did not ACK; stopping here");
+        return;
     }
 
+    i2c_master_dev_handle_t dev = NULL;
+
+    i2c_device_config_t dev_config = {
+        .dev_addr_length = I2C_ADDR_BIT_LEN_7,
+        .device_address = GROVE_AI_ADDR,
+        .scl_speed_hz = I2C_FREQ_HZ,
+    };
+
+    err = i2c_master_bus_add_device(bus, &dev_config, &dev);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "i2c_master_bus_add_device failed: %s", esp_err_to_name(err));
+        return;
+    }
+
+    ESP_LOGI(TAG, "device handle created");
+
+    vTaskDelay(pdMS_TO_TICKS(500));
+
+    grove_write_at(dev, "AT+STAT?\r");
+
+    vTaskDelay(pdMS_TO_TICKS(1000));
+
+    vTaskDelay(pdMS_TO_TICKS(500));
+
+    grove_write_at(dev, "AT+MODELS?\r");
+
+    vTaskDelay(pdMS_TO_TICKS(1000));
+
+    vTaskDelay(pdMS_TO_TICKS(500));
+
+    grove_write_at(dev, "AT+INVOKE=1,0,1?\r");
+
+    vTaskDelay(pdMS_TO_TICKS(1000));
+
+    
+    // Optional: clear/reset the module buffer.
+    //grove_reset(dev);
+
+    //vTaskDelay(pdMS_TO_TICKS(200));
+
     while (1) {
+        uint16_t available = 0;
+
+        err = grove_available(dev, &available);
+
+        if (err == ESP_OK && available > 0) {
+            uint16_t to_read = available;
+
+            if (to_read > 256) {
+                to_read = 256;
+            }
+
+            uint8_t rx[257] = {0};
+
+            err = grove_read_raw(dev, rx, to_read);
+
+            if (err == ESP_OK) {
+                rx[to_read] = '\0';
+                ESP_LOGI(TAG, "RX text:\n%s", (char *)rx);
+            }
+        }
+
         vTaskDelay(pdMS_TO_TICKS(1000));
     }
 }
