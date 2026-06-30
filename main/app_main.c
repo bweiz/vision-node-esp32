@@ -10,6 +10,7 @@
 
 #include "driver/gpio.h"
 #include "driver/i2c_master.h"
+#include "portmacro.h"
 
 #define TAG "grove_i2c_smoke"
 
@@ -95,7 +96,7 @@ static esp_err_t grove_reset(i2c_master_dev_handle_t dev)
         CMD_RESET,
     };
 
-    dump_hex("TX reset", tx, sizeof(tx));
+    //dump_hex("TX reset", tx, sizeof(tx));
 
     esp_err_t err = i2c_master_transmit(dev, tx, sizeof(tx), I2C_TIMEOUT_MS);
 
@@ -120,7 +121,7 @@ static esp_err_t grove_available(i2c_master_dev_handle_t dev, uint16_t *availabl
 
     uint8_t rx[2] = {0};
 
-    dump_hex("TX avail", tx, sizeof(tx));
+    //dump_hex("TX avail", tx, sizeof(tx));
 
     esp_err_t err = i2c_master_transmit(dev, tx, sizeof(tx), I2C_TIMEOUT_MS);
     ESP_LOGI(TAG, "avail command transmit result: %s", esp_err_to_name(err));
@@ -135,7 +136,7 @@ static esp_err_t grove_available(i2c_master_dev_handle_t dev, uint16_t *availabl
     ESP_LOGI(TAG, "avail receive result: %s", esp_err_to_name(err));
 
     if (err == ESP_OK) {
-        dump_hex("RX avail", rx, sizeof(rx));
+        //dump_hex("RX avail", rx, sizeof(rx));
         *available_out = ((uint16_t)rx[0] << 8) | rx[1];
 
         ESP_LOGI(TAG, "available bytes interpreted as: %u",
@@ -162,7 +163,7 @@ static esp_err_t grove_read_raw(i2c_master_dev_handle_t dev,
         0x00,
     };
 
-    dump_hex("TX read", tx, sizeof(tx));
+    //dump_hex("TX read", tx, sizeof(tx));
 
     esp_err_t err = i2c_master_transmit(dev, tx, sizeof(tx), I2C_TIMEOUT_MS);
     ESP_LOGI(TAG, "read command transmit result: %s", esp_err_to_name(err));
@@ -177,7 +178,7 @@ static esp_err_t grove_read_raw(i2c_master_dev_handle_t dev,
     ESP_LOGI(TAG, "read receive result: %s", esp_err_to_name(err));
 
     if (err == ESP_OK) {
-        dump_hex("RX raw", buf, len);
+        //dump_hex("RX raw", buf, len);
     }
 
     return err;
@@ -210,7 +211,7 @@ static esp_err_t grove_write_at(i2c_master_dev_handle_t dev, const char *cmd)
 
     size_t tx_len = 6 + cmd_len;
 
-    dump_hex("TX AT write", tx, tx_len);
+    //dump_hex("TX AT write", tx, tx_len);
     ESP_LOGI(TAG, "TX AT text: %s", cmd);
 
     esp_err_t err = i2c_master_transmit(dev, tx, tx_len, I2C_TIMEOUT_MS);
@@ -444,30 +445,30 @@ void app_main(void)
 
     grove_write_at(dev, "AT+STAT?\r");
 
-    vTaskDelay(pdMS_TO_TICKS(1000));
-
     vTaskDelay(pdMS_TO_TICKS(500));
 
     grove_write_at(dev, "AT+MODELS?\r");
 
-    vTaskDelay(pdMS_TO_TICKS(1000));
-
     vTaskDelay(pdMS_TO_TICKS(500));
 
-    grove_write_at(dev, "AT+INVOKE=1,0,1\r");
-
-    vTaskDelay(pdMS_TO_TICKS(1000));
-
-    
     // Optional: clear/reset the module buffer.
     //grove_reset(dev);
 
     //vTaskDelay(pdMS_TO_TICKS(200));
 
-    while (1) {
-        uint16_t available = 0;
+    uint32_t last_invoke_ms = 0;
 
-        err = grove_available(dev, &available);
+    while (1) {
+
+        uint32_t now_ms = xTaskGetTickCount() * portTICK_PERIOD_MS;
+
+        if ((now_ms - last_invoke_ms) >= 2000) {
+            grove_write_at(dev, "AT+INVOKE=1,0,1\r");
+            last_invoke_ms = now_ms;
+        }
+
+        uint16_t available = 0;
+        esp_err_t err = grove_available(dev, &available);
 
         if (err == ESP_OK && available > 0) {
             uint16_t to_read = available;
@@ -485,6 +486,6 @@ void app_main(void)
             }
         }
 
-        vTaskDelay(pdMS_TO_TICKS(1000));
+        vTaskDelay(pdMS_TO_TICKS(100));
     }
 }
