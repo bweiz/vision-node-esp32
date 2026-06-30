@@ -163,7 +163,6 @@ static esp_err_t grove_read_raw(i2c_master_dev_handle_t dev,
     };
 
     dump_hex("TX read", tx, sizeof(tx));
-    dump_ascii("RX ascii", buf, len);
 
     esp_err_t err = i2c_master_transmit(dev, tx, sizeof(tx), I2C_TIMEOUT_MS);
     ESP_LOGI(TAG, "read command transmit result: %s", esp_err_to_name(err));
@@ -218,6 +217,66 @@ static esp_err_t grove_write_at(i2c_master_dev_handle_t dev, const char *cmd)
 
     ESP_LOGI(TAG, "AT write result: %s", esp_err_to_name(err));
     return err;
+}
+
+#define STREAM_BUF_SIZE 1024
+
+static uint8_t stream_buf[STREAM_BUF_SIZE];
+static size_t stream_len = 0;
+
+static void stream_push_bytes(const uint8_t *data, size_t len) {
+    //  Append new bytes to stream_buf
+    //  search for \n and treat everything before as message
+    //  trim \r if present
+    //  Null terminate temporarily to treat as string
+    //  Move leftover bytes to front of the buffer
+    //  keep incomplete messages for next read
+
+    if (data == NULL || len == 0) {
+        return;
+    }
+
+    if (len > STREAM_BUF_SIZE - stream_len) {
+        ESP_LOGW(TAG, "stream buffer overflow, dropping buffered data");
+        stream_len = 0;
+    }
+
+    if (len > STREAM_BUF_SIZE) {    
+        ESP_LOGW(TAG, "incoming chunk too large");
+        return;
+    } 
+    
+    memcpy(&stream_buf[stream_len], data, len);
+    stream_len += len;
+
+    while(1) {
+        uint8_t *newline = memchr(stream_buf, '\n', stream_len);
+
+        if (newline == NULL) {
+            break;
+        }
+
+        size_t newline_index = newline - stream_buf;
+
+        stream_buf[newline_index] = '\0';
+
+        char *line = (char *)stream_buf;
+
+        if (line[0] == '\r') {
+            line++;
+        }
+    
+        ESP_LOGI(TAG, "GROVE MSG: %s", line);
+    
+        size_t consumed = newline_index + 1;
+        size_t remaining = stream_len - consumed;
+
+        memmove(stream_buf, &stream_buf[consumed], remaining);
+
+        stream_len = remaining;
+    }
+
+
 }
 
 void app_main(void)
@@ -276,19 +335,19 @@ void app_main(void)
 
     vTaskDelay(pdMS_TO_TICKS(500));
 
-    grove_write_at(dev, "AT+STAT?\r");
+    grove_write_at(dev, "AT+STAT\r");
 
     vTaskDelay(pdMS_TO_TICKS(1000));
 
     vTaskDelay(pdMS_TO_TICKS(500));
 
-    grove_write_at(dev, "AT+MODELS?\r");
+    grove_write_at(dev, "AT+MODELS\r");
 
     vTaskDelay(pdMS_TO_TICKS(1000));
 
     vTaskDelay(pdMS_TO_TICKS(500));
 
-    grove_write_at(dev, "AT+INVOKE=1,0,1?\r");
+    grove_write_at(dev, "AT+INVOKE=1,0,1\r");
 
     vTaskDelay(pdMS_TO_TICKS(1000));
 
@@ -310,13 +369,12 @@ void app_main(void)
                 to_read = 256;
             }
 
-            uint8_t rx[257] = {0};
+            uint8_t rx[256] = {0};
 
             err = grove_read_raw(dev, rx, to_read);
 
             if (err == ESP_OK) {
-                rx[to_read] = '\0';
-                ESP_LOGI(TAG, "RX text:\n%s", (char *)rx);
+                stream_push_bytes(rx, to_read);
             }
         }
 
