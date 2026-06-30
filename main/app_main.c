@@ -219,6 +219,70 @@ static esp_err_t grove_write_at(i2c_master_dev_handle_t dev, const char *cmd)
     return err;
 }
 
+typedef enum {
+    GROVE_MSG_UNKNOWN = 0,
+    GROVE_MSG_STAT,
+    GROVE_MSG_MODELS,
+    GROVE_MSG_INVOKE_CONFIG,
+    GROVE_MSG_INFERENCE_RESULT,
+    GROVE_MSG_ERROR
+} grove_msg_type_t;
+
+static grove_msg_type_t classify_grove_message(const char *line)
+{
+    if (line == NULL) {
+        return GROVE_MSG_UNKNOWN;
+    }
+
+    if (strstr(line, "\"code\": 0") == NULL) {
+        return GROVE_MSG_ERROR;
+    }
+
+    if (strstr(line, "\"name\": \"STAT?\"") != NULL) {
+        return GROVE_MSG_STAT;
+    }
+
+    if (strstr(line, "\"name\": \"MODELS?\"") != NULL) {
+        return GROVE_MSG_MODELS;
+    }
+
+    if (strstr(line, "\"name\": \"INVOKE\"") != NULL) {
+        if (strstr(line, "\"boxes\"") != NULL &&
+            strstr(line, "\"resolution\"") != NULL) {
+            return GROVE_MSG_INFERENCE_RESULT;
+        }
+
+        if (strstr(line, "\"algorithm\"") != NULL &&
+            strstr(line, "\"sensor\"") != NULL) {
+            return GROVE_MSG_INVOKE_CONFIG;
+        }
+
+        return GROVE_MSG_UNKNOWN;
+    }
+
+    return GROVE_MSG_UNKNOWN;
+}
+
+
+static const char *grove_msg_type_name(grove_msg_type_t type)
+{
+    switch (type) {
+        case GROVE_MSG_STAT:
+            return "STAT";
+        case GROVE_MSG_MODELS:
+            return "MODELS";
+        case GROVE_MSG_INVOKE_CONFIG:
+            return "INVOKE_CONFIG";
+        case GROVE_MSG_INFERENCE_RESULT:
+            return "INFERENCE_RESULT";
+        case GROVE_MSG_ERROR:
+            return "ERROR";
+        case GROVE_MSG_UNKNOWN:
+        default:
+            return "UNKNOWN";
+    }
+}
+
 #define STREAM_BUF_SIZE 1024
 
 static uint8_t stream_buf[STREAM_BUF_SIZE];
@@ -236,15 +300,17 @@ static void stream_push_bytes(const uint8_t *data, size_t len) {
         return;
     }
 
+    if (len > STREAM_BUF_SIZE) {    
+        ESP_LOGW(TAG, "incoming chunk too large");
+        return;
+    } 
+
     if (len > STREAM_BUF_SIZE - stream_len) {
         ESP_LOGW(TAG, "stream buffer overflow, dropping buffered data");
         stream_len = 0;
     }
 
-    if (len > STREAM_BUF_SIZE) {    
-        ESP_LOGW(TAG, "incoming chunk too large");
-        return;
-    } 
+
     
     memcpy(&stream_buf[stream_len], data, len);
     stream_len += len;
@@ -266,18 +332,23 @@ static void stream_push_bytes(const uint8_t *data, size_t len) {
             line++;
         }
     
-        ESP_LOGI(TAG, "GROVE MSG: %s", line);
-    
+        if (line[0] != '\0') {
+            grove_msg_type_t type = classify_grove_message(line);
+
+            ESP_LOGI(TAG, "GROVE MSG TYPE: %s", grove_msg_type_name(type));
+            ESP_LOGI(TAG, "GROVE MSG: %s", line); 
+        }
+
         size_t consumed = newline_index + 1;
         size_t remaining = stream_len - consumed;
 
         memmove(stream_buf, &stream_buf[consumed], remaining);
-
         stream_len = remaining;
     }
 
 
 }
+
 
 void app_main(void)
 {
@@ -335,13 +406,13 @@ void app_main(void)
 
     vTaskDelay(pdMS_TO_TICKS(500));
 
-    grove_write_at(dev, "AT+STAT\r");
+    grove_write_at(dev, "AT+STAT?\r");
 
     vTaskDelay(pdMS_TO_TICKS(1000));
 
     vTaskDelay(pdMS_TO_TICKS(500));
 
-    grove_write_at(dev, "AT+MODELS\r");
+    grove_write_at(dev, "AT+MODELS?\r");
 
     vTaskDelay(pdMS_TO_TICKS(1000));
 
