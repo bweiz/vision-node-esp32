@@ -283,6 +283,38 @@ static const char *grove_msg_type_name(grove_msg_type_t type)
     }
 }
 
+static void handle_inference_result(const char *line) {
+    if (line == NULL) {
+        return;
+    }
+
+    const char *count_pos = strstr(line, "\"count\":");
+    int count = -1;
+    if (count_pos != NULL) {
+        sscanf(count_pos, "\"count\": %d", &count);
+    }
+
+    bool boxes_empty = strstr(line, "\"boxes\": []") != NULL;
+    int boxes_count = boxes_empty ? 0 : -1; 
+    
+    const char *res_pos = strstr(line, "\"resolution\":");
+    int width = -1;
+    int height = -1;
+
+    if (res_pos != NULL) {
+        sscanf(res_pos, "\"resolution\" : [%d, %d]", &width, &height);
+    }
+
+    ESP_LOGI(TAG,
+             "INFERENCE: count=%d boxes=%d resolution=%dx%d",
+             count,
+             boxes_count,
+             width,
+             height);
+
+}
+
+
 #define STREAM_BUF_SIZE 1024
 
 static uint8_t stream_buf[STREAM_BUF_SIZE];
@@ -337,6 +369,10 @@ static void stream_push_bytes(const uint8_t *data, size_t len) {
 
             ESP_LOGI(TAG, "GROVE MSG TYPE: %s", grove_msg_type_name(type));
             ESP_LOGI(TAG, "GROVE MSG: %s", line); 
+
+            if (type == GROVE_MSG_INFERENCE_RESULT) {
+                handle_inference_result(line);
+            }
         }
 
         size_t consumed = newline_index + 1;
